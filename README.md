@@ -18,7 +18,7 @@ runtime and provides the default Liskov boot path:
 
 ## Runtime context
 
-SDK v0.3.39 exposes a read-only snapshot from signed bootstrap:
+SDK v0.3.40 exposes a read-only snapshot from signed bootstrap:
 
 ```ts
 const runtime = await bootstrapSlipwayRuntime();
@@ -42,7 +42,7 @@ The first supported dependency source is the public GitHub release tag:
 ```json
 {
   "dependencies": {
-    "@proof-computer/liskov-runtime": "github:proof-computer/liskov-runtime-js#v0.3.39"
+    "@proof-computer/liskov-runtime": "github:proof-computer/liskov-runtime-js#v0.3.40"
   }
 }
 ```
@@ -113,6 +113,12 @@ The SDK validates the identity-bound command, invokes the asynchronous handler
 at most once per command in each process, and retries the signed outcome on a
 later check-in if acknowledgement delivery was lost. A new process may handle
 a still-pending command after restart.
+
+Version 0.3.40 sends the first `runtime.health` check-in inside startup, as
+soon as bootstrap, required secrets, and logging have succeeded, and then on
+each interval. An explicit positive `initialDelayMs` or bootstrap `x.h.d`
+still waits; `0` sends immediately. A short run is signed healthy before it
+exits.
 
 Version 0.3.39 adds opt-in application readiness on signed V4 diagnostics.
 Enable `applicationReadiness: true` at bootstrap, then call
@@ -216,7 +222,7 @@ await bootstrapSlipwayRuntime({
   home: "/runtime/.slipway",
   secrets: { mode: "required" },
   logging: { mode: "background", earlyBufferMaxRecords: 100 },
-  runtimeHealth: { intervalMs: 30_000, initialDelayMs: 30_000 },
+  runtimeHealth: { intervalMs: 30_000 },
   onCease: async (command) => {
     await stopApplicationWork(command.reason);
   },
@@ -246,8 +252,9 @@ Common options:
 - `diagnostics`: local callback for redacted runtime diagnostics.
 - `diagnosticSendTimeoutMs`, `diagnosticRemoteBackoffMs`: bounds for remote
   runtime-diagnostic delivery.
-- `runtimeHealth`: optional interval/initial-delay/send-timeout overrides for
-  `runtime.health` diagnostics.
+- `runtimeHealth`: optional interval, initial-delay, and send-timeout
+  overrides for `runtime.health`. Omit the initial delay to check in as soon
+  as startup succeeds.
 - `applicationReadiness`: opt in with `true` to report application readiness
   on signed V4 diagnostics. Defaults to off; call `applicationReady()` once
   the application can serve.
@@ -524,9 +531,15 @@ attempts for 30 seconds so startup, runtime-env, and secret-request flows
 cannot be blocked by observability.
 
 Health diagnostics start under the same authentication rule as other remote
-diagnostics. Defaults are a 30 second initial delay and 30 second interval.
-Compact bootstrap health fields `x.h.i`, `x.h.d`, and `x.h.to`, or the
-matching expanded fields, override interval, initial delay, and send timeout.
+diagnostics. The first `runtime.health` is sent inside startup, without
+waiting for a timer and without delaying startup on the send. Further
+check-ins follow the interval, which defaults to 30 seconds. A positive
+initial delay from the caller (`initialDelayMs`) or the bootstrap (`x.h.d`,
+or the expanded field) still waits, including 30 seconds. An explicit `0`
+sends immediately, the same as leaving the delay unset. An interval of `0`
+sends nothing. Compact bootstrap health fields `x.h.i`, `x.h.d`, and
+`x.h.to`, or the matching expanded fields, override interval, initial delay,
+and send timeout.
 
 Diagnostics redact string fields that look like tokens, secrets, private keys,
 signatures, passwords, or authorization values. Count and boolean presence

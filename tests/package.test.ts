@@ -13,11 +13,11 @@ interface PackageJson {
 }
 
 describe("public package metadata", () => {
-  it("is ready for the v0.3.39 Liskov runtime package path", async () => {
+  it("is ready for the v0.3.40 Liskov runtime package path", async () => {
     const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as PackageJson;
 
     assert.equal(packageJson.name, "@proof-computer/liskov-runtime");
-    assert.equal(packageJson.version, "0.3.39");
+    assert.equal(packageJson.version, "0.3.40");
     assert.equal(packageJson.private, false);
     assert.equal(packageJson.license, "FSL-1.1-ALv2");
     assert.deepEqual(packageJson.repository, {

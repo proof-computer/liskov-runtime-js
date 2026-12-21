@@ -13,6 +13,11 @@ export const LISKOV_RUNTIME_DIAGNOSTIC_DOMAIN_V4 = "proof.liskov.runtime-diagnos
 export const LISKOV_RUNTIME_CONTROL_DOMAIN_V1 = "proof.liskov.runtime-control.v1";
 export const LISKOV_COOPERATIVE_CEASE_CAPABILITY = "cooperative_cease.v1";
 export const DEFAULT_SLIPWAY_RUNTIME_HEALTH_INTERVAL_MS = 30_000;
+/**
+ * Historical first-check-in delay. An omitted delay and an explicit 0 now send
+ * inside `startSlipwayRuntimeHealth`. Pass this value, or any positive delay,
+ * to keep the old wait (ADR-0335 D5).
+ */
 export const DEFAULT_SLIPWAY_RUNTIME_HEALTH_INITIAL_DELAY_MS = 30_000;
 export const DEFAULT_SLIPWAY_RUNTIME_DIAGNOSTIC_SEND_TIMEOUT_MS = 1_500;
 export const DEFAULT_SLIPWAY_RUNTIME_DIAGNOSTIC_REMOTE_BACKOFF_MS = 30_000;
@@ -329,14 +334,12 @@ export function createSlipwayRuntimeDiagnosticEmitter(
 export function startSlipwayRuntimeHealth(options: SlipwayRuntimeHealthOptions = {}): SlipwayRuntimeHealthHandle {
   const intervalMs = nonNegativeInteger(options.intervalMs ?? options.bootstrap?.runtimeHealth?.intervalMs) ??
     DEFAULT_SLIPWAY_RUNTIME_HEALTH_INTERVAL_MS;
-  const initialDelayMs = nonNegativeInteger(options.initialDelayMs ?? options.bootstrap?.runtimeHealth?.initialDelayMs) ??
-    DEFAULT_SLIPWAY_RUNTIME_HEALTH_INITIAL_DELAY_MS;
   const setTimeoutImpl = options.setTimeoutImpl ?? setTimeout;
   const clearTimeoutImpl = options.clearTimeoutImpl ?? clearTimeout;
   const emitter = options.emitter ?? createSlipwayRuntimeDiagnosticEmitter(options);
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const sendNow = async () => {
+  async function sendNow(): Promise<void> {
     if (stopped) return;
     await emitter.emit({
       stage: "runtime.health",
@@ -344,16 +347,30 @@ export function startSlipwayRuntimeHealth(options: SlipwayRuntimeHealthOptions =
       ok: true,
       component: "runtime-health"
     });
-  };
-  const schedule = (delayMs: number) => {
+  }
+  function schedule(delayMs: number): void {
     if (stopped || intervalMs <= 0 || !canSendRemoteDiagnostic(options)) return;
     if (timer) clearTimeoutImpl(timer);
     timer = setTimeoutImpl(() => {
-      void sendNow().finally(() => schedule(intervalMs));
+      beginSend();
     }, delayMs);
     timer.unref?.();
-  };
-  schedule(initialDelayMs);
+  }
+  // The send is not awaited. A slow or failing control plane must not delay
+  // startup, and a rejection must not surface as unhandled. The next interval
+  // is armed only after this send settles (ADR-0335 D5).
+  function beginSend(): void {
+    void sendNow().then(() => {
+      schedule(intervalMs);
+    }, () => {
+      schedule(intervalMs);
+    });
+  }
+  if (intervalMs > 0 && canSendRemoteDiagnostic(options)) {
+    const delayMs = explicitPositiveHealthDelayMs(options);
+    if (delayMs === undefined) beginSend();
+    else schedule(delayMs);
+  }
   return {
     stop() {
       stopped = true;
@@ -362,6 +379,19 @@ export function startSlipwayRuntimeHealth(options: SlipwayRuntimeHealthOptions =
     },
     sendNow
   };
+}
+
+/**
+ * A positive caller `initialDelayMs` wins over bootstrap `x.h.d`. Omitted and
+ * explicit 0 both mean "send inside the start call". Invalid values are not a
+ * delay.
+ */
+function explicitPositiveHealthDelayMs(options: SlipwayRuntimeHealthOptions): number | undefined {
+  const configured = options.initialDelayMs !== undefined
+    ? options.initialDelayMs
+    : options.bootstrap?.runtimeHealth?.initialDelayMs;
+  const delayMs = nonNegativeInteger(configured);
+  return delayMs !== undefined && delayMs > 0 ? delayMs : undefined;
 }
 
 export function redactDiagnostic(diagnostic: SlipwayRuntimeDiagnostic): SlipwayRuntimeDiagnostic {

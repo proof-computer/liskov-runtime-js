@@ -2077,11 +2077,223 @@ describe("top-level Slipway runtime bootstrap", () => {
       handle.stop();
     }
   });
+
+  it("emits no runtime.health when a required secret refuses startup", async () => {
+    const stages: string[] = [];
+    await assert.rejects(() => bootstrapSlipwayRuntime({
+      env: {},
+      bootstrap: {
+        coreUrl: "https://liskov.test",
+        secretsUrl: "https://secrets.liskov.test"
+      },
+      secrets: { mode: "required" },
+      identityProvider: fakeIdentityProvider(),
+      nowMs: () => 1_000,
+      fetchImpl: (async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === "/api/jobs/runtime-diagnostics") {
+          const body = JSON.parse(String(init?.body)) as { stage?: string };
+          stages.push(body.stage ?? "");
+          return jsonResponse({ ok: true });
+        }
+        if (parsed.pathname === "/api/jobs/runtime-bootstrap") return jsonResponse(liskovRuntimeBootstrapResponse());
+        if (parsed.pathname === "/api/jobs/secret-bootstrap") return jsonResponse(liskovSecretBootstrapResponse());
+        if (parsed.pathname === "/api/jobs/runtime-env") return jsonResponse(runtimeEnvResponse(APPLICATION_UID));
+        if (parsed.pathname === "/api/jobs/secret-requests") {
+          return new Response(JSON.stringify({ ok: false, error: "grant_pending", retryable: true }), {
+            status: 409,
+            headers: { "content-type": "application/json" }
+          });
+        }
+        throw new Error(`unexpected path ${parsed.pathname}`);
+      }) as typeof fetch
+    }), /Lockbox rejected secret request|grant_pending/u);
+    assert.equal(stages.includes("runtime.start"), true);
+    assert.equal(stages.includes("runtime.health"), false);
+  });
+
+  it("holds the first health check-in until logging startup finishes, then sends it without a timer", async () => {
+    const env: Record<string, string | undefined> = { BLACKBOX_LOG_CONFIG: "not-json" };
+    const paths: string[] = [];
+    const stages: string[] = [];
+    let releaseLogging: (() => void) | undefined;
+    const loggingGate = new Promise<void>((resolve) => { releaseLogging = resolve; });
+    let loggingHeld = false;
+    const pending = bootstrapSlipwayRuntime({
+      env,
+      bootstrap: {
+        coreUrl: "https://liskov.test",
+        secretsUrl: "https://secrets.liskov.test"
+      },
+      secrets: { mode: "required" },
+      logging: { mode: "required", spoolMode: "memory" },
+      identityProvider: fakeIdentityProvider(),
+      nowMs: () => 1_000,
+      randomBytes: (size) => new Uint8Array(size).fill(7),
+      setTimeoutImpl: (((_callback: () => void) => {
+        return { unref() {} };
+      }) as unknown) as typeof setTimeout,
+      fetchImpl: (async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === "/api/jobs/runtime-diagnostics") {
+          const body = JSON.parse(String(init?.body)) as { stage?: string; status?: string };
+          stages.push(body.stage ?? "");
+          if (body.stage === "slipway.logging.attach" && body.status === "started" && !loggingHeld) {
+            loggingHeld = true;
+            await loggingGate;
+          }
+          return jsonResponse({ ok: true });
+        }
+        paths.push(parsed.pathname);
+        if (parsed.pathname === "/api/jobs/runtime-bootstrap") return jsonResponse(liskovRuntimeBootstrapResponse());
+        if (parsed.pathname === "/api/jobs/secret-bootstrap") return jsonResponse(liskovSecretBootstrapResponse());
+        if (parsed.pathname === "/api/jobs/runtime-env") return jsonResponse(runtimeEnvResponse(APPLICATION_UID));
+        if (parsed.pathname === "/api/jobs/secret-requests") {
+          const request = JSON.parse(String(init?.body)) as { requestedSecretIds: string[] };
+          return jsonResponse(lockboxResponse(request));
+        }
+        throw new Error(`unexpected path ${parsed.pathname}`);
+      }) as typeof fetch
+    });
+    try {
+      for (let attempt = 0; attempt < 20 && !loggingHeld; attempt += 1) await flushAsyncWork();
+      assert.equal(loggingHeld, true, "logging startup was reached");
+      assert.equal(paths.includes("/api/jobs/secret-requests"), true);
+      assert.equal(stages.includes("runtime.health"), false);
+      releaseLogging?.();
+      const handle = await pending;
+      await flushAsyncWork();
+      assert.equal(stages.filter((stage) => stage === "runtime.health").length, 1);
+      handle.stop();
+    } finally {
+      releaseLogging?.();
+    }
+  });
+
+  it("returns from bootstrap while the first health check-in hangs, then continues after the send timeout", async () => {
+    const env: Record<string, string | undefined> = {
+      LISKOV_BOOTSTRAP: JSON.stringify({
+        v: 1,
+        u: "https://slipway.test",
+        a: "generic-worker",
+        p: "1".repeat(64),
+        d: "42",
+        x: { t: "diagnostic-token" }
+      })
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown) => { unhandled.push(error); };
+    process.on("unhandledRejection", onUnhandled);
+    const timers = installManualTimers();
+    let healthStarted = false;
+    const handle = await bootstrapSlipwayRuntime({
+      env,
+      identityProvider: fakeIdentityProvider(),
+      nowMs: () => 1_000,
+      logging: { mode: "off" },
+      diagnosticSendTimeoutMs: 20,
+      setTimeoutImpl: timers.setTimeoutImpl,
+      clearTimeoutImpl: timers.clearTimeoutImpl,
+      fetchImpl: (async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === "/api/jobs/runtime-diagnostics") {
+          const body = JSON.parse(String(init?.body)) as { stage?: string };
+          if (body.stage === "runtime.health") {
+            healthStarted = true;
+            return new Promise<Response>(() => undefined);
+          }
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse(runtimeEnvResponse());
+      }) as typeof fetch
+    });
+    try {
+      await flushAsyncWork();
+      assert.equal(healthStarted, true);
+      assert.equal(handle.runtimeEnv?.response.revision, "runtime-revision-1");
+      const intervalTimers = () => timers.pending().filter((timer) => timer.delayMs === 30_000);
+      assert.equal(intervalTimers().length, 1, "only the runtime-env refresh is armed while health is in flight");
+      const timeout = timers.pending().find((timer) => timer.delayMs === 20);
+      assert.ok(timeout, "the in-flight health send is bounded by the existing send timeout");
+      timeout.callback();
+      await flushAsyncWork();
+      assert.equal(intervalTimers().length, 2, "the next check-in is armed after the send settles");
+      assert.deepEqual(unhandled, []);
+    } finally {
+      handle.stop();
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("keeps bootstrap independent of a rejected first health check-in", async () => {
+    const env: Record<string, string | undefined> = {
+      LISKOV_BOOTSTRAP: JSON.stringify({
+        v: 1,
+        u: "https://slipway.test",
+        a: "generic-worker",
+        p: "1".repeat(64),
+        d: "42",
+        x: { t: "diagnostic-token" }
+      })
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown) => { unhandled.push(error); };
+    process.on("unhandledRejection", onUnhandled);
+    const timers = installManualTimers();
+    let healthAttempts = 0;
+    const handle = await bootstrapSlipwayRuntime({
+      env,
+      identityProvider: fakeIdentityProvider(),
+      nowMs: () => 1_000,
+      logging: { mode: "off" },
+      setTimeoutImpl: timers.setTimeoutImpl,
+      clearTimeoutImpl: timers.clearTimeoutImpl,
+      fetchImpl: (async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === "/api/jobs/runtime-diagnostics") {
+          const body = JSON.parse(String(init?.body)) as { stage?: string };
+          if (body.stage === "runtime.health") {
+            healthAttempts += 1;
+            return new Response("temporary failure", { status: 503 });
+          }
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse(runtimeEnvResponse());
+      }) as typeof fetch
+    });
+    try {
+      await flushAsyncWork();
+      assert.equal(handle.status().ready, true);
+      assert.equal(healthAttempts, 1);
+      assert.equal(timers.pending().filter((timer) => timer.delayMs === 30_000).length, 2);
+      assert.deepEqual(unhandled, []);
+    } finally {
+      handle.stop();
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 async function flushAsyncWork(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
   await Promise.resolve();
+}
+
+function installManualTimers() {
+  const timers: Array<{ delayMs: number; callback: () => void; cleared: boolean }> = [];
+  return {
+    setTimeoutImpl: ((callback: () => void, delayMs?: number) => {
+      const timer = { delayMs: delayMs ?? 0, callback, cleared: false };
+      timers.push(timer);
+      return timer as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutImpl: ((timer: ReturnType<typeof setTimeout>) => {
+      (timer as unknown as { cleared: boolean }).cleared = true;
+    }) as typeof clearTimeout,
+    pending() {
+      return timers.filter((timer) => !timer.cleared);
+    }
+  };
 }
 
 function fakeIdentityProvider(
