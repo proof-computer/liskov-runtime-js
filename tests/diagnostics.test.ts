@@ -13,7 +13,9 @@ import {
   liskovRuntimeDiagnosticV4Message,
   parseRuntimeCeaseControl,
   startSlipwayRuntimeHealth,
-  slipwayRuntimeDiagnosticRequestMessage
+  slipwayRuntimeDiagnosticRequestMessage,
+  type SlipwayRuntimeDiagnosticEmitter,
+  type SlipwayRuntimeHealthOptions
 } from "../src/diagnostics.js";
 import { slipwayRuntimeEnvConfigFromBootstrap, type SlipwayRuntimeEnvConfig } from "../src/runtime-env.js";
 
@@ -704,3 +706,178 @@ describe("UID-bound v4 diagnostics", () => {
     );
   });
 });
+
+describe("runtime health first check-in", () => {
+  const intervalMs = 5_000;
+
+  it("sends the first check-in before any timer and the next one interval after it settles", async () => {
+    let releaseSend: (() => void) | undefined;
+    const harness = healthHarness({
+      intervalMs,
+      emit: async () => {
+        await new Promise<void>((resolve) => { releaseSend = resolve; });
+      }
+    });
+    const health = startSlipwayRuntimeHealth(harness.options);
+    assert.deepEqual(harness.stages, ["runtime.health"]);
+    assert.deepEqual(harness.pending().map((timer) => timer.delayMs), []);
+    releaseSend?.();
+    await flushTicks();
+    assert.deepEqual(harness.pending().map((timer) => timer.delayMs), [intervalMs]);
+    let releaseNext: (() => void) | undefined;
+    harness.emit = async () => {
+      await new Promise<void>((resolve) => { releaseNext = resolve; });
+    };
+    harness.pending()[0]?.callback();
+    assert.deepEqual(harness.stages, ["runtime.health", "runtime.health"]);
+    releaseNext?.();
+    await flushTicks();
+    health.stop();
+  });
+
+  it("delivers the first check-in exactly once when stop() runs immediately", async () => {
+    let releaseSend: (() => void) | undefined;
+    const harness = healthHarness({
+      intervalMs,
+      emit: async () => {
+        await new Promise<void>((resolve) => { releaseSend = resolve; });
+      }
+    });
+    const health = startSlipwayRuntimeHealth(harness.options);
+    health.stop();
+    assert.deepEqual(harness.stages, ["runtime.health"]);
+    releaseSend?.();
+    await flushTicks();
+    assert.deepEqual(harness.stages, ["runtime.health"]);
+    assert.deepEqual(harness.pending(), []);
+  });
+
+  it("keeps an explicit positive delay and treats explicit 0 as immediate", async () => {
+    const callerDelay = healthHarness({ intervalMs, initialDelayMs: 30_000 });
+    const delayed = startSlipwayRuntimeHealth(callerDelay.options);
+    assert.deepEqual(callerDelay.stages, []);
+    assert.deepEqual(callerDelay.pending().map((timer) => timer.delayMs), [30_000]);
+    delayed.stop();
+    assert.deepEqual(callerDelay.pending(), []);
+
+    const bootstrapDelay = healthHarness({
+      intervalMs,
+      bootstrap: baseBootstrap({ runtimeHealth: { initialDelayMs: 30_000 } })
+    });
+    const fromBootstrap = startSlipwayRuntimeHealth(bootstrapDelay.options);
+    assert.deepEqual(bootstrapDelay.stages, []);
+    assert.deepEqual(bootstrapDelay.pending().map((timer) => timer.delayMs), [30_000]);
+    fromBootstrap.stop();
+
+    const callerZero = healthHarness({ intervalMs, initialDelayMs: 0 });
+    const zero = startSlipwayRuntimeHealth(callerZero.options);
+    assert.deepEqual(callerZero.stages, ["runtime.health"]);
+    zero.stop();
+    await flushTicks();
+    assert.deepEqual(callerZero.stages, ["runtime.health"]);
+    assert.deepEqual(callerZero.pending(), []);
+
+    const bootstrapZero = healthHarness({
+      intervalMs,
+      bootstrap: baseBootstrap({ runtimeHealth: { initialDelayMs: 0, intervalMs } })
+    });
+    const zeroBootstrap = startSlipwayRuntimeHealth(bootstrapZero.options);
+    assert.deepEqual(bootstrapZero.stages, ["runtime.health"]);
+    zeroBootstrap.stop();
+    await flushTicks();
+    assert.deepEqual(bootstrapZero.stages, ["runtime.health"]);
+    assert.deepEqual(bootstrapZero.pending(), []);
+  });
+
+  it("sends nothing when the interval is 0 or the runtime cannot authenticate", async () => {
+    const disabled = healthHarness({ intervalMs: 0 });
+    const health = startSlipwayRuntimeHealth(disabled.options);
+    await flushTicks();
+    assert.deepEqual(disabled.stages, []);
+    assert.deepEqual(disabled.pending(), []);
+    health.stop();
+
+    const anonymous = healthHarness({ intervalMs, authenticate: false });
+    const unsigned = startSlipwayRuntimeHealth(anonymous.options);
+    await flushTicks();
+    assert.deepEqual(anonymous.stages, []);
+    assert.deepEqual(anonymous.pending(), []);
+    unsigned.stop();
+  });
+
+  it("continues the loop after a rejected first send without an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown) => { unhandled.push(error); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const harness = healthHarness({
+        intervalMs,
+        emit: async () => { throw new Error("control plane down"); }
+      });
+      const health = startSlipwayRuntimeHealth(harness.options);
+      await flushTicks();
+      assert.deepEqual(harness.stages, ["runtime.health"]);
+      assert.deepEqual(harness.pending().map((timer) => timer.delayMs), [intervalMs]);
+      assert.deepEqual(unhandled, []);
+      health.stop();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+});
+
+interface HealthTimer {
+  delayMs: number;
+  callback: () => void;
+  cleared: boolean;
+}
+
+function healthHarness(input: {
+  intervalMs?: number;
+  initialDelayMs?: number;
+  bootstrap?: SlipwayRuntimeHealthOptions["bootstrap"];
+  authenticate?: boolean;
+  emit?: SlipwayRuntimeDiagnosticEmitter["emit"];
+}) {
+  const stages: string[] = [];
+  const timers: HealthTimer[] = [];
+  let emit = input.emit ?? (async () => undefined);
+  const emitter = {
+    applicationReady() {},
+    configureBootstrap() {},
+    isClosed() { return false; },
+    emit(event) {
+      stages.push(event.stage);
+      return emit(event);
+    },
+    async report() {},
+    async fatal() {}
+  } as SlipwayRuntimeDiagnosticEmitter;
+  const options: SlipwayRuntimeHealthOptions = {
+    emitter,
+    intervalMs: input.intervalMs,
+    initialDelayMs: input.initialDelayMs,
+    bootstrap: input.bootstrap ?? baseBootstrap(),
+    ...(input.authenticate === false ? {} : { identityProvider: recordingIdentityProvider([]) }),
+    setTimeoutImpl: ((callback: () => void, delayMs?: number) => {
+      const timer: HealthTimer = { delayMs: delayMs ?? 0, callback, cleared: false };
+      timers.push(timer);
+      return timer as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutImpl: ((timer: ReturnType<typeof setTimeout>) => {
+      (timer as unknown as HealthTimer).cleared = true;
+    }) as typeof clearTimeout
+  };
+  return {
+    options,
+    stages,
+    get emit() { return emit; },
+    set emit(next: SlipwayRuntimeDiagnosticEmitter["emit"]) { emit = next; },
+    pending() { return timers.filter((timer) => !timer.cleared); }
+  };
+}
+
+async function flushTicks(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await Promise.resolve();
+}
